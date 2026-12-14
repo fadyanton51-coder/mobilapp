@@ -1,0 +1,337 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function chatExists(chatId) {
+      return exists(
+        /databases/$(database)/documents/devhub_chats/$(chatId)
+      );
+    }
+
+    function isChatMember(chatId) {
+      return signedIn()
+        && chatExists(chatId)
+        && request.auth.uid in get(
+          /databases/$(database)/documents/devhub_chats/$(chatId)
+        ).data.memberIds;
+    }
+
+    function isCallParticipant() {
+      return signedIn()
+        && request.auth.uid in resource.data.participantIds;
+    }
+
+    // USER DATA
+    match /users/{uid} {
+      allow read, write: if owns(uid);
+
+      match /bookmarks/{bookmarkId} {
+        allow read, write: if owns(uid);
+      }
+
+      match /devices/{deviceId} {
+        allow read, write: if owns(uid);
+      }
+    }
+
+    // DEVELOPER PROFILES
+    match /devhub_profiles/{uid} {
+      allow read: if signedIn();
+
+      allow create: if owns(uid)
+        && request.resource.data.uid == uid;
+
+      allow update: if owns(uid)
+        && request.resource.data.uid == uid;
+
+      allow delete: if false;
+
+      // PORTFOLIO POSTS
+      match /posts/{postId} {
+        allow read: if signedIn();
+
+        allow create: if owns(uid)
+          && request.resource.data.ownerId == uid;
+
+        allow update, delete: if owns(uid)
+          && resource.data.ownerId == uid;
+      }
+
+      // DEVELOPER PROJECTS
+      match /projects/{projectId} {
+
+        function validProject(data) {
+          return data.keys().hasAll([
+              'ownerId',
+              'title',
+              'description',
+              'technologies',
+              'visibility',
+              'zipUrl',
+              'coverUrl',
+              'githubUrl',
+              'demoUrl',
+              'createdAt',
+              'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'ownerId',
+              'title',
+              'description',
+              'technologies',
+              'visibility',
+              'zipUrl',
+              'coverUrl',
+              'githubUrl',
+              'demoUrl',
+              'createdAt',
+              'updatedAt'
+            ])
+            && data.ownerId == uid
+            && data.title is string
+            && data.title.size() > 0
+            && data.title.size() <= 80
+            && data.description is string
+            && data.description.size() <= 2000
+            && data.technologies is list
+            && data.technologies.size() <= 15
+            && data.visibility == 'public'
+            && (data.zipUrl == null || data.zipUrl is string)
+            && (data.coverUrl == null || data.coverUrl is string)
+            && (data.githubUrl == null || data.githubUrl is string)
+            && (data.demoUrl == null || data.demoUrl is string);
+        }
+
+        // Owner can read all their projects.
+        // Signed-in users can read public projects.
+        allow read: if signedIn()
+          && (
+            owns(uid)
+            || resource.data.visibility == 'public'
+          );
+
+        // Create project.
+        allow create: if owns(uid)
+          && validProject(request.resource.data);
+
+        // Update project without changing its owner or creation date.
+        allow update: if owns(uid)
+          && resource.data.ownerId == uid
+          && request.resource.data.ownerId == uid
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              'title',
+              'description',
+              'technologies',
+              'coverUrl',
+              'githubUrl',
+              'demoUrl',
+              'zipUrl',
+              'updatedAt'
+            ])
+          && validProject(request.resource.data);
+
+        // Only the owner can delete their project.
+        allow delete: if owns(uid)
+          && resource.data.ownerId == uid;
+      }
+    }
+
+    // PRIVATE AND GROUP CHATS
+    match /devhub_chats/{chatId} {
+      allow read: if signedIn()
+        && request.auth.uid in resource.data.memberIds;
+
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in request.resource.data.memberIds
+        && request.resource.data.memberIds is list
+        && request.resource.data.memberIds.size() >= 2
+        && request.resource.data.memberIds.size() <= 100;
+
+      allow update: if isChatMember(chatId)
+        && (
+          request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              'lastMessage',
+              'lastSenderId',
+              'updatedAt'
+            ])
+          ||
+          (
+            resource.data.type == 'group'
+            && resource.data.createdBy == request.auth.uid
+            && request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['title', 'photoUrl', 'updatedAt'])
+          )
+          ||
+          (
+            resource.data.type == 'group'
+            && resource.data.createdBy == request.auth.uid
+            && request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['memberIds'])
+            && request.resource.data.memberIds is list
+            && request.resource.data.memberIds.size() <= 100
+            && request.resource.data.memberIds.hasAll(
+              resource.data.memberIds
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if isChatMember(chatId);
+
+        allow create: if isChatMember(chatId)
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 4000
+          && request.resource.data.type in [
+            'text',
+            'link',
+            'image',
+            'file'
+          ];
+
+        allow update: if isChatMember(chatId)
+          && (
+            (
+              resource.data.senderId == request.auth.uid
+              && request.resource.data.diff(resource.data)
+                .affectedKeys()
+                .hasOnly(['text', 'editedAt'])
+              && request.resource.data.text is string
+              && request.resource.data.text.size() > 0
+              && request.resource.data.text.size() <= 4000
+            )
+            ||
+            (
+              request.resource.data.diff(resource.data)
+                .affectedKeys()
+                .hasOnly(['readBy'])
+              && request.resource.data.readBy is list
+              && (
+                (
+                  !('readBy' in resource.data)
+                  && request.resource.data.readBy.size() == 1
+                )
+                || (
+                  'readBy' in resource.data
+                  && request.resource.data.readBy.hasAll(resource.data.readBy)
+                  && request.resource.data.readBy.size() == resource.data.readBy.size() + 1
+                )
+              )
+              && request.auth.uid in request.resource.data.readBy
+            )
+            ||
+            (
+              request.resource.data.diff(resource.data)
+                .affectedKeys()
+                .hasOnly(['deliveredTo'])
+              && request.resource.data.deliveredTo is list
+              && (
+                (
+                  !('deliveredTo' in resource.data)
+                  && request.resource.data.deliveredTo.size() == 1
+                )
+                || (
+                  'deliveredTo' in resource.data
+                  && request.resource.data.deliveredTo.hasAll(resource.data.deliveredTo)
+                  && request.resource.data.deliveredTo.size() == resource.data.deliveredTo.size() + 1
+                )
+              )
+              && request.auth.uid in request.resource.data.deliveredTo
+            )
+          );
+
+        allow delete: if isChatMember(chatId);
+      }
+    }
+
+    // CALL SIGNALING
+    match /devhub_calls/{callId} {
+      allow read: if isCallParticipant();
+
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.participantIds is list
+        && request.auth.uid in request.resource.data.participantIds
+        && request.resource.data.participantIds.size() >= 2
+        && request.resource.data.participantIds.size() <= 100
+        && isChatMember(
+          request.resource.data.conversationId
+        );
+
+      allow update: if isCallParticipant()
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'status',
+            'acceptedBy',
+            'acceptedAt',
+            'endedAt'
+          ]);
+
+      allow delete: if false;
+    }
+
+    // COMMUNITY LOBBY
+    match /rooms/{roomId} {
+      allow read: if signedIn()
+        && roomId == 'public-lobby';
+
+      allow create: if signedIn()
+        && roomId == 'public-lobby'
+        && request.resource.data.memberUids is list
+        && request.auth.uid in request.resource.data.memberUids;
+
+      allow update: if signedIn()
+        && roomId == 'public-lobby'
+        && request.resource.data.memberUids is list
+        && request.auth.uid in request.resource.data.memberUids
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly(['memberUids', 'updatedAt'])
+        && request.resource.data.memberUids.hasAll(
+          resource.data.memberUids
+        );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if signedIn()
+          && roomId == 'public-lobby'
+          && exists(
+            /databases/$(database)/documents/rooms/$(roomId)
+          )
+          && request.auth.uid in get(
+            /databases/$(database)/documents/rooms/$(roomId)
+          ).data.memberUids;
+
+        allow create: if signedIn()
+          && roomId == 'public-lobby'
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 4000;
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

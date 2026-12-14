@@ -1,0 +1,2930 @@
+﻿DEVHUB PROJECT SOURCE FILES
+
+
+========================================
+FILE: firestore.rules
+========================================
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    match /users/{uid} {
+      allow read, write: if owns(uid);
+      match /bookmarks/{bookmarkId} { allow read, write: if owns(uid); }
+      match /devices/{deviceId} { allow read, write: if owns(uid); }
+    }
+    match /rooms/{roomId} {
+      allow read: if signedIn();
+      allow create, update: if signedIn();
+      match /messages/{messageId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 4000;
+        allow update: if signedIn() && resource.data.senderId == request.auth.uid;
+        allow delete: if signedIn() && resource.data.senderId == request.auth.uid;
+      }
+    }
+  }
+}
+
+
+
+========================================
+FILE: lib\main.dart
+========================================
+
+
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:provider/provider.dart';
+
+import 'providers/app_provider.dart';
+import 'screens/app_shell.dart';
+import 'screens/auth_screen.dart';
+import 'theme/devhub_theme.dart';
+import 'services/notification_service.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  try {
+    await Firebase.initializeApp();
+  } catch (_) {
+    // Firebase remains optional during local demo.
+  }
+
+  try {
+    await NotificationService.initialize();
+  } catch (_) {
+    // Notifications may require platform configuration.
+  }
+
+  runApp(const DevHubApp());
+}
+
+class DevHubApp extends StatelessWidget {
+  const DevHubApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider(
+      create: (_) => AppProvider()..loadBookmarks(),
+      child: Consumer<AppProvider>(
+        builder: (context, app, _) {
+          return MaterialApp(
+            debugShowCheckedModeBanner: false,
+            title: 'GitHub DevHub',
+
+            theme: DevHubTheme.light,
+            darkTheme: DevHubTheme.dark,
+            themeMode: app.isDark ? ThemeMode.dark : ThemeMode.light,
+
+            locale: Locale(app.languageCode),
+
+            supportedLocales: const [
+              Locale('en'),
+              Locale('ar'),
+            ],
+
+            localizationsDelegates: const [
+              GlobalMaterialLocalizations.delegate,
+              GlobalWidgetsLocalizations.delegate,
+              GlobalCupertinoLocalizations.delegate,
+            ],
+
+            builder: (context, child) {
+              return Directionality(
+                textDirection: app.languageCode == 'ar'
+                    ? TextDirection.rtl
+                    : TextDirection.ltr,
+                child: child ?? const SizedBox.shrink(),
+              );
+            },
+
+            home: Firebase.apps.isEmpty
+                ? const AuthScreen()
+                : StreamBuilder<User?>(
+                    stream: FirebaseAuth.instance.authStateChanges(),
+                    builder: (context, snapshot) {
+                      if (snapshot.connectionState ==
+                          ConnectionState.waiting) {
+                        return const Scaffold(
+                          body: Center(
+                            child: CircularProgressIndicator(),
+                          ),
+                        );
+                      }
+
+                      return snapshot.data == null
+                          ? const AuthScreen()
+                          : const AppShell();
+                    },
+                  ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\models\github_user.dart
+========================================
+
+class GithubUser {
+  final String login, avatarUrl, name, bio, htmlUrl, location;
+  final int followers, following, publicRepos, publicGists;
+  const GithubUser({required this.login, required this.avatarUrl, required this.name, required this.bio, required this.htmlUrl, required this.location, required this.followers, required this.following, required this.publicRepos, required this.publicGists});
+  Map<String,dynamic> toJson() => {'login':login,'avatar_url':avatarUrl,'name':name,'bio':bio,'html_url':htmlUrl,'location':location,'followers':followers,'following':following,'public_repos':publicRepos,'public_gists':publicGists};
+  factory GithubUser.fromJson(Map<String, dynamic> j) => GithubUser(
+    login: j['login'] ?? '', avatarUrl: j['avatar_url'] ?? '', name: j['name'] ?? j['login'] ?? '',
+    bio: j['bio'] ?? '', htmlUrl: j['html_url'] ?? '', location: j['location'] ?? '',
+    followers: j['followers'] ?? 0, following: j['following'] ?? 0,
+    publicRepos: j['public_repos'] ?? 0, publicGists: j['public_gists'] ?? 0,
+  );
+}
+
+class GithubRepo {
+  final int id, stars, forks;
+  final String name, description, language, htmlUrl;
+  const GithubRepo({required this.id, required this.name, required this.description, required this.language, required this.stars, required this.forks, required this.htmlUrl});
+  Map<String,dynamic> toJson() => {'id':id,'name':name,'description':description,'language':language,'stargazers_count':stars,'forks_count':forks,'html_url':htmlUrl};
+  factory GithubRepo.fromJson(Map<String, dynamic> j) => GithubRepo(
+    id: j['id'] ?? 0, name: j['name'] ?? '', description: j['description'] ?? '',
+    language: j['language'] ?? 'Unknown', stars: j['stargazers_count'] ?? 0,
+    forks: j['forks_count'] ?? 0, htmlUrl: j['html_url'] ?? '',
+  );
+}
+
+
+
+========================================
+FILE: lib\providers\app_provider.dart
+========================================
+
+
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/github_user.dart';
+import '../services/firebase_service.dart';
+import '../services/github_service.dart';
+
+class AppProvider extends ChangeNotifier {
+  final github = GithubService();
+  final firebase = FirebaseService();
+
+  bool isDark = true;
+  bool isLoading = false;
+  bool isOfflineCache = false;
+  bool _bookmarksLoaded = false;
+  bool _syncingBookmarks = false;
+
+  String languageCode = 'en';
+  String? error;
+
+  GithubUser? selectedUser;
+  GithubUser? compareUser;
+  List<GithubRepo> repos = [];
+
+  final List<String> recentSearches = [];
+  final List<Map<String, dynamic>> saved = [];
+
+  StreamSubscription<dynamic>? _authSubscription;
+
+  AppProvider() {
+    if (firebase.available) {
+      _authSubscription = firebase.authChanges.listen((user) {
+        if (user != null) {
+          syncBookmarksFromCloud();
+        }
+      });
+    }
+  }
+
+  Future<void> search(String username) async {
+    final query = username.trim();
+
+    if (query.isEmpty) {
+      error = 'Enter a GitHub username';
+      notifyListeners();
+      return;
+    }
+
+    isLoading = true;
+    error = null;
+    notifyListeners();
+
+    try {
+      selectedUser = await github.getUser(query);
+      repos = await github.getRepos(query);
+      isOfflineCache = false;
+
+      final cache = await SharedPreferences.getInstance();
+
+      await cache.setString(
+        'cachedProfile_$query',
+        jsonEncode({
+          'user': selectedUser!.toJson(),
+          'repos': repos.map((repo) => repo.toJson()).toList(),
+        }),
+      );
+
+      recentSearches.remove(query);
+      recentSearches.insert(0, query);
+
+      if (recentSearches.length > 8) {
+        recentSearches.removeLast();
+      }
+    } on GithubException catch (exception) {
+      error = exception.message;
+      await _restoreCache(query);
+    } on Exception catch (exception) {
+      error = exception.toString().contains('TimeoutException')
+          ? 'Request timed out. Retry.'
+          : 'Network error. Check your connection and retry.';
+
+      await _restoreCache(query);
+    } finally {
+      isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _restoreCache(String username) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('cachedProfile_$username');
+
+      if (raw == null) return;
+
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+
+      selectedUser = GithubUser.fromJson(
+        data['user'] as Map<String, dynamic>,
+      );
+
+      repos = (data['repos'] as List)
+          .map(
+            (item) => GithubRepo.fromJson(
+              item as Map<String, dynamic>,
+            ),
+          )
+          .toList();
+
+      isOfflineCache = true;
+      error = 'Offline mode: showing your last cached profile.';
+    } catch (_) {
+      // Keep the original request error.
+    }
+  }
+
+  Future<void> loadBookmarks() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      isDark = prefs.getBool('isDark') ?? true;
+      languageCode = prefs.getString('languageCode') ?? 'en';
+
+      final rawSaved = prefs.getString('savedItems');
+
+      if (rawSaved != null) {
+        final decoded = jsonDecode(rawSaved) as List;
+
+        saved
+          ..clear()
+          ..addAll(
+            decoded.map(
+              (item) => Map<String, dynamic>.from(item as Map),
+            ),
+          );
+      } else {
+        saved
+          ..clear()
+          ..addAll(
+            (prefs.getStringList('localBookmarks') ?? []).map(
+              (login) => <String, dynamic>{
+                'type': 'developer',
+                'id': login,
+                'login': login,
+              },
+            ),
+          );
+      }
+
+      _bookmarksLoaded = true;
+      notifyListeners();
+
+      if (firebase.currentUser != null) {
+        await syncBookmarksFromCloud();
+      }
+    } catch (exception) {
+      debugPrint('Could not load saved items: $exception');
+    }
+  }
+
+  Future<void> syncBookmarksFromCloud() async {
+    if (_syncingBookmarks || firebase.currentUser == null) return;
+
+    _syncingBookmarks = true;
+
+    try {
+      if (!_bookmarksLoaded) {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString('savedItems');
+
+        if (raw != null) {
+          final decoded = jsonDecode(raw) as List;
+
+          saved
+            ..clear()
+            ..addAll(
+              decoded.map(
+                (item) => Map<String, dynamic>.from(item as Map),
+              ),
+            );
+        }
+
+        _bookmarksLoaded = true;
+      }
+
+      final cloudItems = await firebase.fetchBookmarks();
+      final merged = <String, Map<String, dynamic>>{};
+
+      for (final item in cloudItems) {
+        final key = _bookmarkKey(item);
+        if (key != null) merged[key] = item;
+      }
+
+      for (final item in saved) {
+        final key = _bookmarkKey(item);
+        if (key != null) merged[key] = item;
+      }
+
+      saved
+        ..clear()
+        ..addAll(merged.values);
+
+      await _persist();
+
+      for (final item in saved) {
+        final type = '${item['type'] ?? ''}';
+        final id = _itemId(item);
+
+        if (id.isEmpty ||
+            (type != 'developer' && type != 'repository')) {
+          continue;
+        }
+
+        await firebase.saveBookmark(
+          type: type,
+          id: id,
+          data: item,
+        );
+      }
+
+      notifyListeners();
+    } catch (exception) {
+      debugPrint('Bookmark cloud sync skipped: $exception');
+    } finally {
+      _syncingBookmarks = false;
+    }
+  }
+
+  String _itemId(Map<String, dynamic> item) {
+    final id = item['id'] ?? item['login'];
+    return id?.toString() ?? '';
+  }
+
+  String? _bookmarkKey(Map<String, dynamic> item) {
+    final type = '${item['type'] ?? ''}';
+    final id = _itemId(item);
+
+    if (id.isEmpty ||
+        (type != 'developer' && type != 'repository')) {
+      return null;
+    }
+
+    return '$type:$id';
+  }
+
+  Future<void> _persist() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    await prefs.setString(
+      'savedItems',
+      jsonEncode(saved),
+    );
+
+    await prefs.setStringList(
+      'localBookmarks',
+      saved
+          .where((item) => item['type'] == 'developer')
+          .map(
+            (item) => '${item['login'] ?? item['id']}',
+          )
+          .toList(),
+    );
+  }
+
+  Future<void> toggleTheme() async {
+    isDark = !isDark;
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('isDark', isDark);
+  }
+
+  Future<void> toggleLanguage() async {
+    languageCode = languageCode == 'en' ? 'ar' : 'en';
+    notifyListeners();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('languageCode', languageCode);
+  }
+
+  Future<void> bookmarkUser(GithubUser user) async {
+    if (!_bookmarksLoaded) {
+      await loadBookmarks();
+    }
+
+    final exists = isBookmarked(user.login);
+
+    if (exists) {
+      saved.removeWhere(
+        (item) =>
+            item['type'] == 'developer' &&
+            '${item['login'] ?? item['id']}' == user.login,
+      );
+    } else {
+      saved.add({
+        'type': 'developer',
+        'id': user.login,
+        'login': user.login,
+        'name': user.name,
+        'avatar_url': user.avatarUrl,
+        'html_url': user.htmlUrl,
+      });
+    }
+
+    notifyListeners();
+
+    try {
+      await _persist();
+    } catch (exception) {
+      debugPrint(
+        'Could not persist developer bookmark: $exception',
+      );
+    }
+
+    try {
+      if (exists) {
+        await firebase.removeBookmark(
+          'developer_${user.login}',
+        );
+      } else {
+        await firebase.saveBookmark(
+          type: 'developer',
+          id: user.login,
+          data: {
+            'login': user.login,
+            'name': user.name,
+            'avatar_url': user.avatarUrl,
+            'html_url': user.htmlUrl,
+          },
+        );
+      }
+    } catch (exception) {
+      debugPrint(
+        'Developer bookmark cloud update skipped: $exception',
+      );
+    }
+
+    notifyListeners();
+  }
+
+  Future<void> bookmarkRepo(
+    GithubRepo repo, {
+    String? ownerLogin,
+  }) async {
+    if (!_bookmarksLoaded) {
+      await loadBookmarks();
+    }
+
+    final id = repo.id.toString();
+    final exists = isRepoBookmarked(repo.id);
+
+    if (exists) {
+      saved.removeWhere(
+        (item) =>
+            item['type'] == 'repository' &&
+            '${item['id']}' == id,
+      );
+    } else {
+      saved.add({
+        'type': 'repository',
+        'id': id,
+        'name': repo.name,
+        'owner_login': ownerLogin ?? selectedUser?.login ?? '',
+        'description': repo.description,
+        'language': repo.language,
+        'stars': repo.stars,
+        'html_url': repo.htmlUrl,
+      });
+    }
+
+    notifyListeners();
+
+    try {
+      await _persist();
+    } catch (exception) {
+      debugPrint(
+        'Could not persist repository bookmark: $exception',
+      );
+    }
+
+    try {
+      if (exists) {
+        await firebase.removeBookmark('repository_$id');
+      } else {
+        await firebase.saveBookmark(
+          type: 'repository',
+          id: id,
+          data: {
+            'name': repo.name,
+            'owner_login': ownerLogin ?? selectedUser?.login ?? '',
+            'description': repo.description,
+            'language': repo.language,
+            'stars': repo.stars,
+            'html_url': repo.htmlUrl,
+          },
+        );
+      }
+    } catch (exception) {
+      debugPrint(
+        'Repository bookmark cloud update skipped: $exception',
+      );
+    }
+
+    notifyListeners();
+  }
+
+  bool isBookmarked(String login) {
+    return saved.any(
+      (item) =>
+          item['type'] == 'developer' &&
+          '${item['login'] ?? item['id']}' == login,
+    );
+  }
+
+  bool isRepoBookmarked(int id) {
+    return saved.any(
+      (item) =>
+          item['type'] == 'repository' &&
+          '${item['id']}' == id.toString(),
+    );
+  }
+
+  Future<void> removeLocalBookmark(String login) async {
+    saved.removeWhere(
+      (item) =>
+          item['type'] == 'developer' &&
+          '${item['login'] ?? item['id']}' == login,
+    );
+
+    notifyListeners();
+
+    try {
+      await _persist();
+      await firebase.removeBookmark('developer_$login');
+    } catch (exception) {
+      debugPrint(
+        'Could not remove developer bookmark: $exception',
+      );
+    }
+
+    notifyListeners();
+  }
+
+  Future<void> removeSavedItem(String id, String type) async {
+    saved.removeWhere(
+      (item) =>
+          item['type'] == type &&
+          _itemId(item) == id,
+    );
+
+    notifyListeners();
+
+    try {
+      await _persist();
+      await firebase.removeBookmark('${type}_$id');
+    } catch (exception) {
+      debugPrint(
+        'Could not remove saved item: $exception',
+      );
+    }
+
+    notifyListeners();
+  }
+
+  Future<void> setCompareUser(String username) async {
+    try {
+      compareUser = await github.getUser(username);
+    } catch (_) {
+      compareUser = null;
+    }
+
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _authSubscription?.cancel();
+    super.dispose();
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\ai_insights_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import '../models/github_user.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+class AiInsightsScreen extends StatelessWidget{final GithubUser user;final List<GithubRepo> repos;const AiInsightsScreen({super.key,required this.user,required this.repos});@override Widget build(BuildContext context){final stars=repos.fold<int>(0,(s,r)=>s+r.stars);final avg=repos.isEmpty?0:stars/repos.length;final forks=repos.fold<int>(0,(s,r)=>s+r.forks);final langs=<String,int>{};for(final r in repos){if(r.language.isNotEmpty&&r.language!='Unknown')langs[r.language]=(langs[r.language]??0)+1;}final top=langs.entries.toList()..sort((a,b)=>b.value.compareTo(a.value));final insights=<String>[];insights.add(user.followers>10000?'Large audience: this profile has a strong follower base.':'Growing audience: consistent public activity can help expand reach.');insights.add(avg>20?'High repository engagement: fetched repositories average more than 20 stars.':'Repository engagement is moderate in the fetched public repositories.');insights.add(top.isEmpty?'No language metadata was available in the fetched repositories.':'Most represented language: ${top.first.key}.');insights.add(forks>stars?'Repositories have more forks than stars in aggregate.':'Stars currently exceed forks across fetched repositories.');return Scaffold(appBar:AppBar(title:const Text('AI Insights')),body:ListView(padding:const EdgeInsets.all(20),children:[const Text('PROFILE INTELLIGENCE',style:TextStyle(color:DevHubColors.cyan,letterSpacing:1.5,fontSize:11)),const SizedBox(height:8),Text('@${user.login}',style:const TextStyle(fontSize:26,fontWeight:FontWeight.bold)),const SizedBox(height:16),NeonCard(glow:DevHubColors.cyan,child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[const Text('Developer snapshot',style:TextStyle(fontWeight:FontWeight.bold,fontSize:18)),const SizedBox(height:10),Text('${user.publicRepos} public repositories â€¢ $stars stars â€¢ $forks forks'),Text('${top.length} detected languages in the fetched repository set',style:const TextStyle(color:DevHubColors.muted))])),const SizedBox(height:16),...insights.asMap().entries.map((e)=>Padding(padding:const EdgeInsets.only(bottom:10),child:NeonCard(child:Row(crossAxisAlignment:CrossAxisAlignment.start,children:[Text('0${e.key+1}',style:const TextStyle(color:DevHubColors.pink,fontWeight:FontWeight.bold)),const SizedBox(width:12),Expanded(child:Text(e.value))])))),const SizedBox(height:8),const Text('These are rule-based insights generated on-device from public GitHub API data. They are not an external generative-AI diagnosis.',style:TextStyle(color:DevHubColors.muted,fontSize:11))]));}}
+
+
+
+========================================
+FILE: lib\screens\app_shell.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../providers/app_provider.dart';
+import '../theme/devhub_theme.dart';
+import '../widgets/ambient_background.dart';
+import '../services/push_service.dart';
+import 'search_screen.dart';
+import 'bookmarks_screen.dart';
+import 'compare_screen.dart';
+import 'chat_screen.dart';
+
+class AppShell extends StatefulWidget {
+  const AppShell({super.key});
+  @override
+  State<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends State<AppShell> {
+  int index = 0;
+
+  final pages = const [
+    SearchScreen(), BookmarksScreen(), CompareScreen(), ChatScreen(),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    PushService.initializeForCurrentUser().catchError((_) {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context.read<AppProvider>().firebase.joinPublicLobby().catchError((_) {});
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ar = context.watch<AppProvider>().languageCode == 'ar';
+    return Scaffold(
+      extendBody: true,
+      body: AmbientBackground(
+        child: SafeArea(
+          bottom: false,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 380),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(.035, .015), end: Offset.zero,
+                ).animate(animation),
+                child: child,
+              ),
+            ),
+            child: KeyedSubtree(key: ValueKey(index), child: pages[index]),
+          ),
+        ),
+      ),
+      bottomNavigationBar: Container(
+        decoration: BoxDecoration(
+          color: DevHubColors.navy.withValues(alpha: .97),
+          border: Border(
+            top: BorderSide(color: DevHubColors.royalBlue.withValues(alpha: .45)),
+          ),
+          boxShadow: [
+            BoxShadow(color: DevHubColors.burgundy.withValues(alpha: .13), blurRadius: 22),
+          ],
+        ),
+        child: NavigationBar(
+          height: 72,
+          backgroundColor: Colors.transparent,
+          indicatorColor: DevHubColors.burgundy.withValues(alpha: .30),
+          selectedIndex: index,
+          onDestinationSelected: (value) => setState(() => index = value),
+          destinations: [
+            NavigationDestination(
+              icon: const Icon(Icons.explore_outlined),
+              selectedIcon: const Icon(Icons.explore, color: DevHubColors.warmWhite),
+              label: ar ? 'Ø§ÙƒØªØ´Ù' : 'Discover',
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.bookmark_border_rounded),
+              selectedIcon: const Icon(Icons.bookmark_rounded, color: DevHubColors.warmWhite),
+              label: ar ? 'Ø§Ù„Ù…Ø­ÙÙˆØ¸Ø§Øª' : 'Saved',
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.compare_arrows_rounded),
+              selectedIcon: const Icon(Icons.compare_arrows_rounded, color: DevHubColors.warmWhite),
+              label: ar ? 'Ù…Ù‚Ø§Ø±Ù†Ø©' : 'Compare',
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.forum_outlined),
+              selectedIcon: const Icon(Icons.forum_rounded, color: DevHubColors.warmWhite),
+              label: ar ? 'Ø§Ù„Ø¯Ø±Ø¯Ø´Ø©' : 'Chat',
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\auth_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import '../services/firebase_service.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+import 'app_shell.dart';
+class AuthScreen extends StatefulWidget {const AuthScreen({super.key});@override State<AuthScreen> createState()=>_AuthScreenState();}
+class _AuthScreenState extends State<AuthScreen>{final email=TextEditingController(),password=TextEditingController();bool create=false,busy=false,obscure=true;String? error;
+Future<void> submit()async{if(email.text.trim().isEmpty||password.text.length<6){setState(()=>error='Enter a valid email and password (6+ characters).');return;}setState(() { busy=true; error=null; });try{final s=FirebaseService();if(create){await s.signUp(email.text.trim(),password.text);}else{await s.signIn(email.text.trim(),password.text);}}on FirebaseAuthException catch(e){setState(()=>error=e.message??'Authentication failed.');}catch(e){setState(()=>error=e.toString());}finally{if(mounted)setState(()=>busy=false);}}
+@override void dispose(){email.dispose();password.dispose();super.dispose();}
+@override Widget build(BuildContext context)=>Scaffold(body:Stack(children:[Positioned(top:-110,right:-90,child:_orb(280,DevHubColors.purple)),Positioned(bottom:-120,left:-90,child:_orb(300,DevHubColors.cyan)),SafeArea(child:Center(child:SingleChildScrollView(padding:const EdgeInsets.all(24),child:ConstrainedBox(constraints:const BoxConstraints(maxWidth:440),child:Column(children:[Container(width:86,height:86,decoration:BoxDecoration(shape:BoxShape.circle,color:DevHubColors.panel,border:Border.all(color:DevHubColors.cyan),boxShadow:[BoxShadow(color:DevHubColors.purple.withOpacity(.6),blurRadius:32)]),child:const Icon(Icons.code,size:46,color:DevHubColors.cyan)),const SizedBox(height:20),const Text('GitHub DevHub',style:TextStyle(fontSize:30,fontWeight:FontWeight.w900)),const Text('Discover â€¢ Analyze â€¢ Compare',style:TextStyle(color:DevHubColors.muted)),const SizedBox(height:28),NeonCard(glow:DevHubColors.cyan,child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[Text(create?'Create your account':'Welcome back',style:const TextStyle(fontSize:22,fontWeight:FontWeight.bold)),const SizedBox(height:16),TextField(controller:email,keyboardType:TextInputType.emailAddress,decoration:const InputDecoration(labelText:'Email address',prefixIcon:Icon(Icons.alternate_email))),const SizedBox(height:12),TextField(controller:password,obscureText:obscure,decoration:InputDecoration(labelText:'Password',prefixIcon:const Icon(Icons.lock_outline),suffixIcon:IconButton(onPressed:()=>setState(()=>obscure=!obscure),icon:Icon(obscure?Icons.visibility:Icons.visibility_off)))),if(error!=null)Padding(padding:const EdgeInsets.only(top:10),child:Text(error!,style:const TextStyle(color:DevHubColors.pink))),const SizedBox(height:16),FilledButton(onPressed:busy?null:submit,child:Padding(padding:const EdgeInsets.all(12),child:Text(busy?'Please waitâ€¦':create?'Create account':'Sign in'))),TextButton(onPressed:()=>setState(() { create=!create; error=null; }),child:Text(create?'Already registered? Sign in':'Create an account')),if(!create)TextButton(onPressed:()async{if(email.text.trim().isEmpty){setState(()=>error='Enter your email first.');return;}try{await FirebaseService().resetPassword(email.text.trim());if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Password reset email sent.')));}catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('$e')));}},child:const Text('Forgot password?'))])),const SizedBox(height:14),OutlinedButton.icon(onPressed:()=>Navigator.pushReplacement(context,MaterialPageRoute(builder:(_)=>const AppShell())),icon:const Icon(Icons.explore),label:const Text('Explore demo without Firebase')),const SizedBox(height:8),const Text('Cloud features activate after Firebase setup.',style:TextStyle(color:DevHubColors.muted,fontSize:11))])))))]));
+Widget _orb(double s,Color c)=>Container(width:s,height:s,decoration:BoxDecoration(shape:BoxShape.circle,gradient:RadialGradient(colors:[c.withOpacity(.25),c.withOpacity(0)])));
+}
+
+
+
+========================================
+FILE: lib\screens\bookmarks_screen.dart
+========================================
+
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../providers/app_provider.dart';
+import '../theme/devhub_theme.dart';
+import '../widgets/neon_card.dart';
+import 'profile_screen.dart';
+
+class BookmarksScreen extends StatefulWidget {
+  const BookmarksScreen({super.key});
+
+  @override
+  State<BookmarksScreen> createState() => _BookmarksScreenState();
+}
+
+class _BookmarksScreenState extends State<BookmarksScreen> {
+  final Set<String> _openingItems = {};
+
+  Future<void> _openItem(
+    BuildContext context,
+    AppProvider app,
+    Map<String, dynamic> item,
+  ) async {
+    final isRepository = item['type'] == 'repository';
+    final id = '${item['id'] ?? item['login'] ?? ''}';
+    final login = '${item['login'] ?? id}';
+
+    if (id.isEmpty) return;
+
+    if (isRepository) {
+      final url = '${item['html_url'] ?? ''}';
+      final uri = Uri.tryParse(url);
+
+      if (uri == null ||
+          (uri.scheme != 'https' && uri.scheme != 'http')) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Repository link is unavailable.')),
+        );
+        return;
+      }
+
+      try {
+        final opened = await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+        );
+
+        if (!opened && context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not open GitHub repository.')),
+          );
+        }
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not open GitHub repository.')),
+          );
+        }
+      }
+      return;
+    }
+
+    if (_openingItems.contains(id)) return;
+
+    setState(() => _openingItems.add(id));
+
+    try {
+      final user = await app.github.getUser(login);
+      final repos = await app.github.getRepos(login);
+
+      if (!mounted) return;
+
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ProfileScreen(
+            user: user,
+            repos: repos,
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not load developer: $e'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _openingItems.remove(id));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppProvider>();
+    final isArabic = app.languageCode == 'ar';
+
+    return ListView(
+      padding: const EdgeInsets.all(20),
+      children: [
+        Text(
+          isArabic ? 'Ù…Ø¬Ù…ÙˆØ¹ØªÙƒ' : 'YOUR COLLECTION',
+          style: const TextStyle(
+            color: DevHubColors.royalBlue,
+            letterSpacing: 2,
+            fontSize: 11,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          isArabic ? 'Ø§Ù„Ø¹Ù†Ø§ØµØ± Ø§Ù„Ù…Ø­ÙÙˆØ¸Ø©' : 'Saved items',
+          style: const TextStyle(
+            fontSize: 28,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        if (app.saved.isEmpty)
+          NeonCard(
+            glow: DevHubColors.burgundy,
+            child: Column(
+              children: [
+                const Icon(
+                  Icons.bookmark_add_outlined,
+                  size: 46,
+                  color: DevHubColors.red,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  isArabic
+                      ? 'Ù…Ø¬Ù…ÙˆØ¹ØªÙƒ Ù„Ø³Ù‡ ÙØ§Ø¶ÙŠØ©'
+                      : 'Your collection is waiting',
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  isArabic
+                      ? 'Ø§Ø­ÙØ¸ Ø§Ù„Ù…Ø·ÙˆØ±ÙŠÙ† Ø£Ùˆ Ø§Ù„Ù…Ø³ØªÙˆØ¯Ø¹Ø§Øª Ø§Ù„Ù…Ù…ÙŠØ²Ø© ÙˆÙ‡ØªÙ„Ø§Ù‚ÙŠÙ‡Ø§ Ù‡Ù†Ø§.'
+                      : 'Save developers or repositories and find them here.',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: DevHubColors.muted),
+                ),
+              ],
+            ),
+          )
+        else
+          ...app.saved.map((item) {
+            final isRepository = item['type'] == 'repository';
+            final id = '${item['id'] ?? item['login'] ?? ''}';
+            final login = '${item['login'] ?? id}';
+            final title = isRepository
+                ? '${item['name'] ?? 'Repository'}'
+                : '@$login';
+
+            final subtitle = isRepository
+                ? 'Repository â€¢ â˜… ${item['stars'] ?? 0}'
+                : 'GitHub developer';
+
+            final isOpening = _openingItems.contains(id);
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: () => _openItem(context, app, item),
+                child: NeonCard(
+                  child: Row(
+                    children: [
+                      if (!isRepository &&
+                          (item['avatar_url']?.toString().isNotEmpty ?? false))
+                        CircleAvatar(
+                          radius: 21,
+                          backgroundImage: CachedNetworkImageProvider(
+                            '${item['avatar_url']}',
+                          ),
+                        )
+                      else
+                        Icon(
+                          isRepository
+                              ? Icons.code
+                              : Icons.person_outline,
+                          color: DevHubColors.royalBlue,
+                          size: 28,
+                        ),
+
+                      const SizedBox(width: 12),
+
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            Text(
+                              subtitle,
+                              style: const TextStyle(
+                                color: DevHubColors.muted,
+                                fontSize: 12,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              isArabic
+                                  ? 'Ø§Ø¶ØºØ· Ù„Ù„ÙØªØ­'
+                                  : 'Tap to open',
+                              style: const TextStyle(
+                                color: DevHubColors.royalBlue,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      if (isOpening)
+                        const SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                          ),
+                        )
+                      else
+                        IconButton(
+                          tooltip: isArabic
+                              ? 'Ø¥Ø²Ø§Ù„Ø© Ù…Ù† Ø§Ù„Ù…Ø­ÙÙˆØ¸Ø§Øª'
+                              : 'Remove saved item',
+                          onPressed: () => app.removeSavedItem(
+                            id,
+                            isRepository ? 'repository' : 'developer',
+                          ),
+                          icon: const Icon(
+                            Icons.bookmark_remove_outlined,
+                            color: DevHubColors.red,
+                          ),
+                        ),
+
+                      const SizedBox(width: 4),
+                      const Icon(
+                        Icons.arrow_forward_ios,
+                        size: 14,
+                        color: DevHubColors.muted,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\chat_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:provider/provider.dart';
+
+import '../services/firebase_service.dart';
+import '../providers/app_provider.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+
+class ChatScreen extends StatefulWidget {
+  const ChatScreen({super.key});
+
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen> {
+  final TextEditingController input = TextEditingController();
+  final List<Map<String, String>> localMessages = [];
+
+  bool sending = false;
+
+  @override
+  void dispose() {
+    input.dispose();
+    super.dispose();
+  }
+
+  Future<void> send() async {
+    final message = input.text.trim();
+
+    if (message.isEmpty || sending) return;
+
+    final firebase = context.read<AppProvider>().firebase;
+    final user = firebase.currentUser;
+
+    // Local demo mode: Firebase is unavailable or nobody is signed in.
+    if (user == null) {
+      setState(() {
+        localMessages.add({
+          'text': message,
+          'sender': 'You',
+        });
+        input.clear();
+      });
+      return;
+    }
+
+    setState(() {
+      sending = true;
+    });
+
+    try {
+      await firebase.joinPublicLobby();
+      await firebase.sendMessage('public-lobby', message);
+
+      if (mounted) {
+        input.clear();
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Message not sent: $error'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          sending = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppProvider>();
+    final isArabic = app.languageCode == 'ar';
+    final firebase = app.firebase;
+    final currentUser = firebase.currentUser;
+    final cloudEnabled = currentUser != null;
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'COMMUNITY / LOBBY',
+                      style: TextStyle(
+                        color: DevHubColors.cyan,
+                        letterSpacing: 1.5,
+                        fontSize: 11,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      isArabic ? 'Ø¯Ø±Ø¯Ø´Ø© DevHub' : 'DevHub Chat',
+                      style: const TextStyle(
+                        fontSize: 27,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                cloudEnabled
+                    ? Icons.wifi_tethering
+                    : Icons.wifi_tethering_off,
+                color: cloudEnabled
+                    ? DevHubColors.cyan
+                    : DevHubColors.muted,
+              ),
+            ],
+          ),
+        ),
+
+        Expanded(
+          child: cloudEnabled
+              ? StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                  stream: firebase.messages('public-lobby'),
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Text(
+                            'Chat error: ${snapshot.error}',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      );
+                    }
+
+                    if (!snapshot.hasData) {
+                      return const Center(
+                        child: CircularProgressIndicator(),
+                      );
+                    }
+
+                    final messages = snapshot.data!.docs.map((document) {
+                      final data = document.data();
+                      final senderId = '${data['senderId'] ?? ''}';
+
+                      return {
+                        'text': '${data['text'] ?? ''}',
+                        'sender': senderId == currentUser.uid
+                            ? 'You'
+                            : '${data['senderEmail'] ?? 'Developer'}',
+                      };
+                    }).toList();
+
+                    return _buildMessages(messages);
+                  },
+                )
+              : localMessages.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: NeonCard(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.forum_outlined,
+                                size: 42,
+                                color: DevHubColors.pink,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                isArabic
+                                    ? 'Ø£Ù‡Ù„Ø§Ù‹ Ø¨Ùƒ ÙÙŠ Ø§Ù„Ù…Ø­Ø§Ø¯Ø«Ø©'
+                                    : 'Welcome to the lobby',
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                isArabic
+                                    ? 'Ø±Ø³Ø§Ø¦Ù„Ùƒ Ø§Ù„ØªØ¬Ø±ÙŠØ¨ÙŠØ© ØªØ¸Ù‡Ø± Ø¹Ù„Ù‰ Ù‡Ø°Ø§ Ø§Ù„Ø¬Ù‡Ø§Ø² ÙÙ‚Ø·. Ø³Ø¬Ù‘Ù„ Ø§Ù„Ø¯Ø®ÙˆÙ„ Ø¨Ø§Ø³ØªØ®Ø¯Ø§Ù… Firebase Ù„Ù…Ø²Ø§Ù…Ù†Ø© Ø§Ù„Ù…Ø­Ø§Ø¯Ø«Ø©.'
+                                    : 'Demo messages stay on this device. Sign in with Firebase to sync chat across devices.',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: DevHubColors.muted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    )
+                  : _buildMessages(localMessages),
+        ),
+
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: input,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => send(),
+                  decoration: InputDecoration(
+                    hintText: isArabic
+                        ? 'Ø§ÙƒØªØ¨ Ø±Ø³Ø§Ù„Ø©...'
+                        : 'Write a message...',
+                    prefixIcon: const Icon(
+                      Icons.chat_bubble_outline,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              IconButton.filled(
+                onPressed: sending ? null : send,
+                icon: sending
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(
+                        Icons.send_rounded,
+                        color: Colors.white,
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildMessages(List<Map<String, String>> messages) {
+    if (messages.isEmpty) {
+      return const Center(
+        child: Text(
+          'No messages yet. Start the conversation!',
+          style: TextStyle(color: DevHubColors.muted),
+        ),
+      );
+    }
+
+    return ListView.builder(
+      padding: const EdgeInsets.all(16),
+      itemCount: messages.length,
+      itemBuilder: (context, index) {
+        final message = messages[index];
+        final isMine = message['sender'] == 'You';
+
+        return Align(
+          alignment: isMine
+              ? Alignment.centerRight
+              : Alignment.centerLeft,
+          child: Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(13),
+            constraints: const BoxConstraints(maxWidth: 300),
+            decoration: BoxDecoration(
+              color: isMine
+                  ? DevHubColors.burgundy.withValues(alpha: .30)
+                  : DevHubColors.panel.withValues(alpha: .92),
+              borderRadius: BorderRadius.only(
+                topLeft: const Radius.circular(18),
+                topRight: const Radius.circular(18),
+                bottomLeft: Radius.circular(isMine ? 18 : 5),
+                bottomRight: Radius.circular(isMine ? 5 : 18),
+              ),
+              border: Border.all(
+                color: (isMine ? DevHubColors.red : DevHubColors.royalBlue)
+                    .withValues(alpha: .48),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  message['sender'] ?? 'Developer',
+                  style: TextStyle(
+  color: isMine ? DevHubColors.red : DevHubColors.royalBlue,
+  fontSize: 11,
+),
+                ),
+                const SizedBox(height: 4),
+                Text(message['text'] ?? ''),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+
+========================================
+FILE: lib\screens\compare_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../providers/app_provider.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+
+class CompareScreen extends StatefulWidget { const CompareScreen({super.key}); @override State<CompareScreen> createState() => _CompareScreenState(); }
+class _CompareScreenState extends State<CompareScreen> { final a = TextEditingController(text: 'torvalds'); final b = TextEditingController(text: 'octocat'); bool loading = false;
+ @override void dispose(){a.dispose();b.dispose();super.dispose();}
+ @override Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(20), children: [const Text('DEVHUB â€¢ HEAD TO HEAD', style: TextStyle(color: DevHubColors.cyan, letterSpacing: 2, fontSize: 11)), const SizedBox(height: 8), const Text('Compare developers', style: TextStyle(fontSize: 27, fontWeight: FontWeight.bold)), const SizedBox(height: 18), NeonCard(glow: DevHubColors.burgundy, child: Column(children: [TextField(controller: a, decoration: const InputDecoration(labelText: 'Developer one', prefixIcon: Icon(Icons.person_outline))), const SizedBox(height: 10), TextField(controller: b, decoration: const InputDecoration(labelText: 'Developer two', prefixIcon: Icon(Icons.person_outline))), const SizedBox(height: 12), FilledButton.icon(onPressed: () async { setState(()=>loading=true); final p=context.read<AppProvider>(); await p.search(a.text); final first=p.selectedUser; await p.setCompareUser(b.text); if (mounted) setState(()=>loading=false); if (first != null && p.compareUser != null && mounted) showModalBottomSheet(context: context, backgroundColor: DevHubColors.panel, builder: (_) => Padding(padding: const EdgeInsets.all(20), child: Column(mainAxisSize: MainAxisSize.min, children: [const Text('Developer comparison', style: TextStyle(fontSize: 20,fontWeight: FontWeight.bold)), const SizedBox(height: 18), _line('Followers', first.followers, p.compareUser!.followers), _line('Repositories', first.publicRepos, p.compareUser!.publicRepos), _line('Following', first.following, p.compareUser!.following)]))); }, icon: const Icon(Icons.compare_arrows), label: Text(loading?'Analyzing...':'Compare now'))])), const SizedBox(height: 16), const NeonCard(child: Text('Compare followers, repositories and community reach side by side. More dimensions can be added as the analytics layer grows.'))]);
+ Widget _line(String title,int x,int y)=>Padding(padding: const EdgeInsets.symmetric(vertical: 8),child: Row(children:[Expanded(child:Text('$x',textAlign:TextAlign.right)),Expanded(flex:2,child:Text(title,textAlign:TextAlign.center,style:const TextStyle(color:DevHubColors.cyan))),Expanded(child:Text('$y'))]));
+}
+
+
+
+========================================
+FILE: lib\screens\profile_screen.dart
+========================================
+
+
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../models/github_user.dart';
+import '../providers/app_provider.dart';
+import '../services/report_service.dart';
+import '../theme/devhub_theme.dart';
+import '../widgets/neon_card.dart';
+import 'ai_insights_screen.dart';
+import 'video_call_screen.dart';
+
+class ProfileScreen extends StatelessWidget {
+  final GithubUser user;
+  final List<GithubRepo> repos;
+
+  const ProfileScreen({
+    super.key,
+    required this.user,
+    required this.repos,
+  });
+
+  Future<void> _openRepository(
+    BuildContext context,
+    GithubRepo repo,
+  ) async {
+    final uri = Uri.tryParse(repo.htmlUrl);
+
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http')) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Repository link is unavailable.'),
+        ),
+      );
+      return;
+    }
+
+    try {
+      final opened = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+
+      if (!opened && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not open GitHub repository.'),
+          ),
+        );
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not open GitHub repository.'),
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final totalStars = repos.fold<int>(
+      0,
+      (sum, repo) => sum + repo.stars,
+    );
+
+    final languages = <String, int>{};
+
+    for (final repo in repos) {
+      if (repo.language.isNotEmpty &&
+          repo.language != 'Unknown') {
+        languages[repo.language] =
+            (languages[repo.language] ?? 0) + 1;
+      }
+    }
+
+    final topLanguages = languages.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('@${user.login}'),
+        actions: [
+          IconButton(
+            tooltip: 'AI insights',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => AiInsightsScreen(
+                  user: user,
+                  repos: repos,
+                ),
+              ),
+            ),
+            icon: const Icon(Icons.auto_awesome),
+          ),
+          IconButton(
+            tooltip: 'Export PDF',
+            onPressed: () => ReportService.exportDeveloper(
+              user,
+              repos,
+            ),
+            icon: const Icon(Icons.picture_as_pdf_outlined),
+          ),
+          IconButton(
+            tooltip: 'Video room',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const VideoCallScreen(),
+              ),
+            ),
+            icon: const Icon(Icons.video_call_outlined),
+          ),
+          Consumer<AppProvider>(
+            builder: (context, app, _) {
+              final isSaved = app.isBookmarked(user.login);
+
+              return IconButton(
+                tooltip: isSaved
+                    ? 'Remove bookmark'
+                    : 'Save developer',
+                onPressed: () => app.bookmarkUser(user),
+                icon: Icon(
+                  isSaved
+                      ? Icons.bookmark_rounded
+                      : Icons.bookmark_border,
+                  color: isSaved ? DevHubColors.red : null,
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          NeonCard(
+            glow: DevHubColors.royalBlue,
+            child: Column(
+              children: [
+                CircleAvatar(
+                  radius: 45,
+                  backgroundImage: CachedNetworkImageProvider(
+                    user.avatarUrl,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  user.name,
+                  style: const TextStyle(
+                    fontSize: 24,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Text(
+                  '@${user.login}',
+                  style: const TextStyle(
+                    color: DevHubColors.royalBlue,
+                  ),
+                ),
+                if (user.bio.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(
+                      user.bio,
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                if (user.location.isNotEmpty)
+                  Text(
+                    'âŒ– ${user.location}',
+                    style: const TextStyle(
+                      color: DevHubColors.muted,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          GridView.count(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            crossAxisCount: 2,
+            childAspectRatio: 1.7,
+            crossAxisSpacing: 12,
+            mainAxisSpacing: 12,
+            children: [
+              _stat('Followers', user.followers),
+              _stat('Following', user.following),
+              _stat('Repositories', user.publicRepos),
+              _stat('Total stars', totalStars),
+            ],
+          ),
+
+          const SizedBox(height: 18),
+
+          NeonCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Language fingerprint',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 170,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: PieChart(
+                          PieChartData(
+                            sections: List.generate(
+                              topLanguages.take(5).length,
+                              (index) => PieChartSectionData(
+                                value: topLanguages[index]
+                                    .value
+                                    .toDouble(),
+                                color: [
+                                  DevHubColors.burgundy,
+                                  DevHubColors.royalBlue,
+                                  DevHubColors.red,
+                                  Colors.orange,
+                                  Colors.green,
+                                ][index],
+                                radius: 48,
+                                showTitle: false,
+                              ),
+                            ),
+                            sectionsSpace: 3,
+                            centerSpaceRadius: 32,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: topLanguages.take(5).map((entry) {
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 3,
+                              ),
+                              child: Text(
+                                '${entry.key}  ${entry.value}',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          const Text(
+            'TOP REPOSITORIES',
+            style: TextStyle(
+              color: DevHubColors.muted,
+              letterSpacing: 1.5,
+              fontSize: 11,
+            ),
+          ),
+
+          const SizedBox(height: 10),
+
+          ...([...repos]..sort(
+            (a, b) => b.stars.compareTo(a.stars),
+          ))
+              .take(8)
+              .map(
+            (repo) => Padding(
+              padding: const EdgeInsets.only(bottom: 9),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => _openRepository(context, repo),
+                child: NeonCard(
+                  padding: const EdgeInsets.all(13),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.code,
+                        color: DevHubColors.royalBlue,
+                      ),
+                      const SizedBox(width: 10),
+
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              repo.name,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            Text(
+                              repo.description.isEmpty
+                                  ? 'No description'
+                                  : repo.description,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: DevHubColors.muted,
+                                fontSize: 12,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Tap to open on GitHub',
+                              style: TextStyle(
+                                color: DevHubColors.royalBlue,
+                                fontSize: 10,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      Text('â˜… ${repo.stars}'),
+
+                      Consumer<AppProvider>(
+                        builder: (context, app, _) {
+                          final isSaved =
+                              app.isRepoBookmarked(repo.id);
+
+                          return IconButton(
+                            tooltip: isSaved
+                                ? 'Remove saved repository'
+                                : 'Save repository',
+                           onPressed: () => app.bookmarkRepo(
+  repo,
+  ownerLogin: user.login,
+),
+                            icon: Icon(
+                              isSaved
+                                  ? Icons.bookmark_rounded
+                                  : Icons.bookmark_border,
+                              color: isSaved
+                                  ? DevHubColors.red
+                                  : null,
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _stat(String label, int value) {
+    return NeonCard(
+      padding: const EdgeInsets.all(13),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          TweenAnimationBuilder<double>(
+            tween: Tween(
+              begin: 0,
+              end: value.toDouble(),
+            ),
+            duration: const Duration(milliseconds: 900),
+            builder: (_, current, __) => Text(
+              current.toInt().toString(),
+              style: const TextStyle(
+                fontSize: 23,
+                fontWeight: FontWeight.bold,
+                color: DevHubColors.royalBlue,
+              ),
+            ),
+          ),
+          Text(
+            label,
+            style: const TextStyle(
+              color: DevHubColors.muted,
+              fontSize: 12,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\search_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+
+import '../providers/app_provider.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+import 'profile_screen.dart';
+import 'settings_screen.dart';
+
+class SearchScreen extends StatefulWidget {
+  const SearchScreen({super.key});
+
+  @override
+  State<SearchScreen> createState() => _SearchScreenState();
+}
+
+class _SearchScreenState extends State<SearchScreen> {
+  final TextEditingController controller = TextEditingController();
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  void searchUser(AppProvider app, String username) {
+    final query = username.trim();
+    if (query.isEmpty) return;
+    controller.text = query;
+    app.search(query);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppProvider>();
+    final ar = app.languageCode == 'ar';
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'GITHUB DEVHUB',
+                    style: TextStyle(
+                      color: DevHubColors.blue,
+                      letterSpacing: 2,
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    ar ? 'Ø§ÙƒØªØ´Ù Ø§Ù„Ù…ÙˆØ§Ù‡Ø¨.' : 'Discover talent.',
+                    style: const TextStyle(
+                      fontSize: 29,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    ar
+                        ? 'Ø­Ù„Ù‘Ù„ Ø§Ù„Ù…Ø·ÙˆØ± ÙˆØ±Ø§Ø¡ Ø§Ù„ÙƒÙˆØ¯.'
+                        : 'Decode the developer behind the code.',
+                    style: const TextStyle(color: DevHubColors.muted),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              onPressed: app.toggleTheme,
+              icon: const Icon(Icons.brightness_6_outlined),
+            ),
+            IconButton(
+              onPressed: app.toggleLanguage,
+              icon: const Icon(Icons.language),
+            ),
+            IconButton(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => const SettingsScreen(),
+                ),
+              ),
+              icon: const Icon(Icons.settings_outlined),
+            ),
+          ],
+        ),
+        const SizedBox(height: 24),
+        NeonCard(
+          glow: DevHubColors.royalBlue,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                ar ? 'Ø§Ø¨Ø­Ø« Ø¹Ù† Ù…Ø·ÙˆØ±' : 'Find a developer',
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: controller,
+                textInputAction: TextInputAction.search,
+                onSubmitted: (value) => searchUser(app, value),
+                decoration: InputDecoration(
+                  hintText: ar ? 'Ù…Ø«Ø§Ù„: torvalds' : 'e.g. torvalds',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: IconButton(
+                    onPressed: () => searchUser(app, controller.text),
+                    icon: const Icon(
+                      Icons.arrow_forward_rounded,
+                      color: DevHubColors.blue,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                children: ['torvalds', 'octocat', 'gaearon']
+                    .map(
+                      (username) => ActionChip(
+                        label: Text(username),
+                        onPressed: () => searchUser(app, username),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 22),
+        if (app.isLoading)
+          const Center(
+            child: Padding(
+              padding: EdgeInsets.all(28),
+              child: CircularProgressIndicator(),
+            ),
+          ),
+        if (app.error != null)
+          NeonCard(
+            glow: DevHubColors.red,
+            child: Column(
+              children: [
+                const Icon(
+                  Icons.wifi_off,
+                  color: DevHubColors.pink,
+                  size: 32,
+                ),
+                const SizedBox(height: 8),
+                Text(app.error!, textAlign: TextAlign.center),
+                TextButton.icon(
+                  onPressed: () => app.search(controller.text),
+                  icon: const Icon(Icons.refresh),
+                  label: Text(ar ? 'Ø¥Ø¹Ø§Ø¯Ø© Ø§Ù„Ù…Ø­Ø§ÙˆÙ„Ø©' : 'Retry'),
+                ),
+              ],
+            ),
+          ),
+        if (app.selectedUser != null && !app.isLoading)
+          InkWell(
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => ProfileScreen(
+                  user: app.selectedUser!,
+                  repos: app.repos,
+                ),
+              ),
+            ),
+            child: NeonCard(
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    radius: 32,
+                    backgroundImage: CachedNetworkImageProvider(
+                      app.selectedUser!.avatarUrl,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          app.selectedUser!.name,
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        Text(
+                          '@${app.selectedUser!.login}',
+                          style: const TextStyle(
+                            color: DevHubColors.blue,
+                          ),
+                        ),
+                        Text(
+                          '${app.selectedUser!.followers} followers Â· '
+                          '${app.selectedUser!.publicRepos} repos',
+                          style: const TextStyle(
+                            color: DevHubColors.muted,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Icon(Icons.arrow_forward_ios, size: 16),
+                ],
+              ),
+            ),
+          ),
+        if (app.recentSearches.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          Text(
+            ar ? 'Ø¹Ù…Ù„ÙŠØ§Øª Ø§Ù„Ø¨Ø­Ø« Ø§Ù„Ø£Ø®ÙŠØ±Ø©' : 'RECENT SEARCHES',
+            style: const TextStyle(
+              color: DevHubColors.muted,
+              letterSpacing: 1.4,
+              fontSize: 11,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            children: app.recentSearches
+                .map(
+                  (username) => ActionChip(
+                    label: Text(username),
+                    onPressed: () => searchUser(app, username),
+                  ),
+                )
+                .toList(),
+          ),
+        ],
+        const SizedBox(height: 24),
+        Text(
+          ar ? 'Ø§ÙƒØªØ´Ø§Ù Ø³Ø±ÙŠØ¹' : 'QUICK DISCOVERY',
+          style: const TextStyle(
+            color: DevHubColors.muted,
+            letterSpacing: 1.5,
+            fontSize: 11,
+          ),
+        ),
+        const SizedBox(height: 10),
+        NeonCard(
+          child: Row(
+            children: [
+              const Icon(Icons.bolt, color: DevHubColors.pink),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  ar
+                      ? 'Ø§Ø¨Ø­Ø« Ø¹Ù† Ø­Ø³Ø§Ø¨Ø§Øª GitHub Ø§Ù„Ø¹Ø§Ù…Ø© ÙˆØ§Ø³ØªÙƒØ´Ù Ø§Ù„Ù…Ø³ØªÙˆØ¯Ø¹Ø§Øª ÙˆØ§Ù„Ù„ØºØ§Øª ÙˆØ§Ù„Ø¥Ø­ØµØ§Ø¦ÙŠØ§Øª.'
+                      : 'Search public GitHub profiles and explore repositories, languages and community stats.',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\settings_screen.dart
+========================================
+
+
+import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:provider/provider.dart';
+
+import '../providers/app_provider.dart';
+import '../services/media_service.dart';
+import '../services/firebase_service.dart';
+import '../widgets/neon_card.dart';
+import '../theme/devhub_theme.dart';
+import 'auth_screen.dart';
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  bool uploading = false;
+  String? uploadedUrl;
+
+  Future<void> _exitToLogin({required bool isDemo}) async {
+    if (!isDemo) {
+      await FirebaseService().signOut();
+    }
+
+    if (!mounted) return;
+
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (_) => const AuthScreen()),
+      (route) => false,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppProvider>();
+    final user = Firebase.apps.isEmpty
+        ? null
+        : FirebaseAuth.instance.currentUser;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Settings'),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text(
+            'PERSONALIZE YOUR SPACE',
+            style: TextStyle(
+              color: DevHubColors.cyan,
+              letterSpacing: 1.5,
+              fontSize: 11,
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          // Appearance and language
+          NeonCard(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(
+                    Icons.palette_outlined,
+                    color: DevHubColors.cyan,
+                  ),
+                  title: const Text('Appearance'),
+                  subtitle: Text(app.isDark ? 'Neon Dark' : 'Light'),
+                  trailing: Switch(
+                    value: app.isDark,
+                    onChanged: (_) => app.toggleTheme(),
+                  ),
+                ),
+                const Divider(),
+                ListTile(
+                  leading: const Icon(
+                    Icons.language,
+                    color: DevHubColors.pink,
+                  ),
+                  title: const Text('Language'),
+                  subtitle: Text(
+                    app.languageCode == 'ar' ? 'Ø§Ù„Ø¹Ø±Ø¨ÙŠØ©' : 'English',
+                  ),
+                  trailing: TextButton(
+                    onPressed: app.toggleLanguage,
+                    child: const Text('Switch'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // Cloud profile media
+          NeonCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Cloud profile media',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 17,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  user == null
+                      ? 'Sign in with Firebase to upload your profile image to Storage.'
+                      : 'Signed in as ${user.email ?? user.uid}',
+                  style: const TextStyle(color: DevHubColors.muted),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  onPressed: user == null || uploading
+                      ? null
+                      : () async {
+                          setState(() => uploading = true);
+
+                          try {
+                            uploadedUrl = await MediaService()
+                                .pickAndUploadProfileImage();
+
+                            if (uploadedUrl != null && mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text(
+                                    'Profile image uploaded to Firebase Storage.',
+                                  ),
+                                ),
+                              );
+                            }
+                          } catch (e) {
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('$e')),
+                              );
+                            }
+                          } finally {
+                            if (mounted) {
+                              setState(() => uploading = false);
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.cloud_upload_outlined),
+                  label: Text(
+                    uploading ? 'Uploadingâ€¦' : 'Choose image & upload',
+                  ),
+                ),
+                if (uploadedUrl != null)
+                  SelectableText(
+                    uploadedUrl!,
+                    style: const TextStyle(
+                      color: DevHubColors.cyan,
+                      fontSize: 11,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // Account
+          NeonCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Account',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 17,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  user == null
+                      ? 'Demo mode â€” cloud account is not connected.'
+                      : 'Firebase Authentication is active.',
+                  style: const TextStyle(color: DevHubColors.muted),
+                ),
+                const SizedBox(height: 12),
+
+                if (user == null)
+                  OutlinedButton.icon(
+                    onPressed: () => _exitToLogin(isDemo: true),
+                    icon: const Icon(
+                      Icons.exit_to_app,
+                      color: DevHubColors.pink,
+                    ),
+                    label: const Text(
+                      'Exit Demo & Back to Login',
+                      style: TextStyle(color: DevHubColors.pink),
+                    ),
+                  ),
+
+                if (user != null)
+                  OutlinedButton.icon(
+                    onPressed: () => _exitToLogin(isDemo: false),
+                    icon: const Icon(Icons.logout),
+                    label: const Text('Sign out'),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\screens\video_call_screen.dart
+========================================
+
+import 'package:flutter/material.dart';
+import '../theme/devhub_theme.dart';
+import '../widgets/neon_card.dart';
+
+class VideoCallScreen extends StatelessWidget {
+  const VideoCallScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('DevHub Video Room')),
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: NeonCard(
+            glow: DevHubColors.pink,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.video_call_rounded, size: 64, color: DevHubColors.cyan),
+                const SizedBox(height: 14),
+                const Text('Video calling module', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                const Text(
+                  'The call interface is ready for a WebRTC / LiveKit / Agora provider. Add signaling, TURN credentials and platform permissions to enable real device-to-device calls.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: DevHubColors.muted),
+                ),
+                const SizedBox(height: 16),
+                const Text('No fake call is started. Configure the provider first.', style: TextStyle(color: DevHubColors.pink, fontSize: 12)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+
+========================================
+FILE: lib\services\firebase_service.dart
+========================================
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+
+class FirebaseService {
+  bool get available => Firebase.apps.isNotEmpty;
+
+  FirebaseAuth get _auth => FirebaseAuth.instance;
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
+
+  User? get currentUser => available ? _auth.currentUser : null;
+
+  Stream<User?> get authChanges =>
+      available ? _auth.authStateChanges() : const Stream<User?>.empty();
+
+  Future<UserCredential> signIn(String email, String password) {
+    if (!available) {
+      throw StateError(
+        'Firebase is not configured yet. Use Explore demo or connect Firebase.',
+      );
+    }
+    return _auth.signInWithEmailAndPassword(
+      email: email,
+      password: password,
+    );
+  }
+
+  Future<UserCredential> signUp(String email, String password) {
+    if (!available) {
+      throw StateError('Firebase is not configured yet.');
+    }
+    return _auth.createUserWithEmailAndPassword(
+      email: email,
+      password: password,
+    );
+  }
+
+  Future<void> resetPassword(String email) async {
+    if (!available) throw StateError('Firebase is not configured yet.');
+    await _auth.sendPasswordResetEmail(email: email);
+  }
+
+  Future<void> signOut() async {
+    if (available) await _auth.signOut();
+  }
+
+  Future<void> saveBookmark({
+    required String type,
+    required String id,
+    required Map<String, dynamic> data,
+  }) async {
+    final user = currentUser;
+    if (user == null) return;
+
+    await _db
+        .collection('users')
+        .doc(user.uid)
+        .collection('bookmarks')
+        .doc('${type}_$id')
+        .set({
+      ...data,
+      'id': id,
+      'type': type,
+      'savedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  Future<List<Map<String, dynamic>>> fetchBookmarks() async {
+    final user = currentUser;
+    if (user == null) return [];
+
+    final snapshot = await _db
+        .collection('users')
+        .doc(user.uid)
+        .collection('bookmarks')
+        .get();
+
+    return snapshot.docs.map((doc) {
+      final data = Map<String, dynamic>.from(doc.data());
+      data['id'] ??= doc.id.substring(doc.id.indexOf('_') + 1);
+      return data;
+    }).toList();
+  }
+
+  Future<void> removeBookmark(String documentId) async {
+    final user = currentUser;
+    if (user == null) return;
+
+    await _db
+        .collection('users')
+        .doc(user.uid)
+        .collection('bookmarks')
+        .doc(documentId)
+        .delete();
+  }
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> bookmarks() {
+    final user = currentUser;
+    if (user == null) return const Stream.empty();
+
+    return _db
+        .collection('users')
+        .doc(user.uid)
+        .collection('bookmarks')
+        .orderBy('savedAt', descending: true)
+        .snapshots();
+  }
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> messages(String roomId) {
+    return _db
+        .collection('rooms')
+        .doc(roomId)
+        .collection('messages')
+        .orderBy('createdAt')
+        .limit(100)
+        .snapshots();
+  }
+
+  Future<void> joinPublicLobby() async {
+    final user = currentUser;
+    if (user == null) return;
+
+    await _db.collection('rooms').doc('public-lobby').set({
+      'memberUids': FieldValue.arrayUnion([user.uid]),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+  }
+
+  Future<void> sendMessage(String roomId, String text) async {
+    final user = currentUser;
+    if (user == null) {
+      throw StateError('Sign in to use cloud chat.');
+    }
+
+    await _db.collection('rooms').doc(roomId).set({
+      'memberUids': FieldValue.arrayUnion([user.uid]),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }, SetOptions(merge: true));
+
+    await _db
+        .collection('rooms')
+        .doc(roomId)
+        .collection('messages')
+        .add({
+      'text': text,
+      'senderId': user.uid,
+      'senderEmail': user.email ?? 'Developer',
+      'createdAt': FieldValue.serverTimestamp(),
+      'read': false,
+    });
+  }
+}
+
+
+
+========================================
+FILE: lib\services\github_service.dart
+========================================
+
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import '../models/github_user.dart';
+
+class GithubService {
+  static const _base = 'https://api.github.com';
+  final http.Client _client;
+  GithubService({http.Client? client}) : _client = client ?? http.Client();
+
+  Future<GithubUser> getUser(String username) async {
+    final response = await _client.get(Uri.parse('$_base/users/${Uri.encodeComponent(username)}'), headers: {'Accept': 'application/vnd.github+json', 'User-Agent': 'GitHub-DevHub-Flutter'}).timeout(const Duration(seconds: 12));
+    if (response.statusCode == 404) throw const GithubException('Developer not found. Check the username.');
+    if (response.statusCode == 403) throw const GithubException('GitHub rate limit reached. Try again later or configure a token.');
+    if (response.statusCode != 200) throw GithubException('GitHub returned ${response.statusCode}.');
+    return GithubUser.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<List<GithubRepo>> getRepos(String username) async {
+    final response = await _client.get(Uri.parse('$_base/users/${Uri.encodeComponent(username)}/repos?per_page=100&sort=updated'), headers: {'Accept': 'application/vnd.github+json', 'User-Agent': 'GitHub-DevHub-Flutter'}).timeout(const Duration(seconds: 12));
+    if (response.statusCode != 200) throw GithubException('Could not load repositories (${response.statusCode}).');
+    return (jsonDecode(response.body) as List).map((e) => GithubRepo.fromJson(e as Map<String, dynamic>)).toList();
+  }
+}
+
+class GithubException implements Exception {
+  final String message;
+  const GithubException(this.message);
+  @override
+  String toString() => message;
+}
+
+
+
+========================================
+FILE: lib\services\media_service.dart
+========================================
+
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:image_picker/image_picker.dart';
+import 'firebase_service.dart';
+
+class MediaService {
+  final _picker = ImagePicker();
+  Future<String?> pickAndUploadProfileImage() async {
+    final user = FirebaseService().currentUser;
+    if (user == null) throw StateError('Sign in before uploading profile media.');
+    final file = await _picker.pickImage(source: ImageSource.gallery, imageQuality: 82, maxWidth: 1200);
+    if (file == null) return null;
+    final bytes = await file.readAsBytes();
+    final ref = FirebaseStorage.instance.ref('users/${user.uid}/profile/${DateTime.now().millisecondsSinceEpoch}.jpg');
+    await ref.putData(bytes, SettableMetadata(contentType: 'image/jpeg'));
+    return ref.getDownloadURL();
+  }
+}
+
+
+
+========================================
+FILE: lib\services\notification_service.dart
+========================================
+
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+class NotificationService {
+  static final _plugin=FlutterLocalNotificationsPlugin();
+  static Future<void> initialize() async {const android=AndroidInitializationSettings('@mipmap/ic_launcher');const settings=InitializationSettings(android:android);await _plugin.initialize(settings);}
+  static Future<void> show(String title,String body) async {const details=NotificationDetails(android:AndroidNotificationDetails('devhub_updates','DevHub updates',channelDescription:'Developer activity and app updates',importance:Importance.high,priority:Priority.high));await _plugin.show(DateTime.now().millisecondsSinceEpoch.remainder(100000),title,body,details);}
+}
+
+
+
+========================================
+FILE: lib\services\push_service.dart
+========================================
+
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+class PushService {
+  static Future<void> initializeForCurrentUser() async {
+    if (Firebase.apps.isEmpty || FirebaseAuth.instance.currentUser == null) return;
+    final messaging = FirebaseMessaging.instance;
+    await messaging.requestPermission(alert: true, badge: true, sound: true);
+    final token = await messaging.getToken();
+    final user = FirebaseAuth.instance.currentUser;
+    if (token != null && user != null) {
+      await FirebaseFirestore.instance.collection('users').doc(user.uid)
+        .collection('devices').doc(token.hashCode.toString())
+        .set({'token': token, 'updatedAt': FieldValue.serverTimestamp(), 'platform': 'mobile'}, SetOptions(merge: true));
+    }
+    messaging.onTokenRefresh.listen((next) async {
+      final current = FirebaseAuth.instance.currentUser;
+      if (current == null) return;
+      await FirebaseFirestore.instance.collection('users').doc(current.uid)
+        .collection('devices').doc(next.hashCode.toString())
+        .set({'token': next, 'updatedAt': FieldValue.serverTimestamp(), 'platform': 'mobile'}, SetOptions(merge: true));
+    });
+  }
+}
+
+
+
+========================================
+FILE: lib\services\report_service.dart
+========================================
+
+import 'package:pdf/widgets.dart' as pw;
+import 'package:pdf/pdf.dart';
+import 'package:printing/printing.dart';
+import '../models/github_user.dart';
+class ReportService {
+ static Future<void> exportDeveloper(GithubUser user,List<GithubRepo> repos) async {
+  final doc=pw.Document(); final stars=repos.fold<int>(0,(s,r)=>s+r.stars);
+  final langs=<String,int>{};for(final r in repos){if(r.language.isNotEmpty&&r.language!='Unknown')langs[r.language]=(langs[r.language]??0)+1;}
+  final sorted=langs.entries.toList()..sort((a,b)=>b.value.compareTo(a.value));
+  doc.addPage(pw.MultiPage(pageFormat:PdfPageFormat.a4,build:(context)=>[
+   pw.Header(level:0,child:pw.Text('GitHub DevHub â€” Developer Report')),
+   pw.Text('Generated: ${DateTime.now().toIso8601String()}'),pw.SizedBox(height:18),
+   pw.Text(user.name,style:pw.TextStyle(fontSize:22,fontWeight:pw.FontWeight.bold)),pw.Text('@${user.login}'),pw.Text(user.bio),pw.SizedBox(height:12),
+   pw.Table.fromTextArray(data:[['Metric','Value'],['Followers','${user.followers}'],['Following','${user.following}'],['Public repositories','${user.publicRepos}'],['Stars in fetched repositories','$stars']]),
+   pw.SizedBox(height:18),pw.Header(level:1,child:pw.Text('Languages')),pw.Table.fromTextArray(data:[['Language','Repository count'],...sorted.map((e)=>[e.key,'${e.value}'])]),
+   pw.SizedBox(height:18),pw.Header(level:1,child:pw.Text('Top repositories')),
+   ...([...repos]..sort((a,b)=>b.stars.compareTo(a.stars))).take(15).map((r)=>pw.Padding(padding:const pw.EdgeInsets.symmetric(vertical:4),child:pw.Text('${r.name}  â€¢  â˜… ${r.stars}  â€¢  ${r.language}'))),
+   pw.SizedBox(height:20),pw.Text('Data source: GitHub REST API. Language totals are based on the repositories returned by the API, not byte-level language statistics.')
+  ])); await Printing.layoutPdf(onLayout:(format)async=>doc.save());
+ }
+}
+
+
+
+========================================
+FILE: lib\theme\devhub_theme.dart
+========================================
+
+import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
+
+/// GitHub DevHub â€” BarÃ§a Cyber visual identity.
+class DevHubColors {
+  static const bg = Color(0xFF071329);       // deep navy
+  static const panel = Color(0xFF102447);    // glass panel base
+  static const navy = Color(0xFF0B1633);
+  static const burgundy = Color(0xFFA50044);
+  static const royalBlue = Color(0xFF004D98);
+  static const red = Color(0xFFE5253A);
+  static const blue = Color(0xFF168BFF);
+  static const purple = burgundy;            // compatibility aliases
+  static const cyan = blue;
+  static const pink = red;
+  static const muted = Color(0xFFAFBED7);
+  static const warmWhite = Color(0xFFF5F1E8);
+  static const glass = Color(0xB3102447);
+}
+
+class DevHubTheme {
+  static ThemeData get light => ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.light,
+    scaffoldBackgroundColor: const Color(0xFFF3F5FA),
+    colorScheme: const ColorScheme.light(
+      primary: DevHubColors.burgundy,
+      secondary: DevHubColors.royalBlue,
+      surface: Colors.white,
+    ),
+    textTheme: GoogleFonts.spaceGroteskTextTheme(ThemeData.light().textTheme),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Colors.transparent, elevation: 0,
+      foregroundColor: DevHubColors.navy, centerTitle: false,
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true, fillColor: const Color(0xFFE8EDF5),
+      hintStyle: const TextStyle(color: Color(0xFF71809A)),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(18), borderSide: BorderSide.none),
+      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(18), borderSide: BorderSide.none),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(18),
+        borderSide: const BorderSide(color: DevHubColors.royalBlue, width: 1.4),
+      ),
+    ),
+    cardTheme: CardThemeData(
+      color: Colors.white, elevation: 0,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+    ),
+  );
+
+  static ThemeData get dark => ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    scaffoldBackgroundColor: DevHubColors.bg,
+    colorScheme: const ColorScheme.dark(
+      primary: DevHubColors.red,
+      secondary: DevHubColors.blue,
+      surface: DevHubColors.panel,
+    ),
+    textTheme: GoogleFonts.spaceGroteskTextTheme(ThemeData.dark().textTheme).apply(
+      bodyColor: DevHubColors.warmWhite,
+      displayColor: DevHubColors.warmWhite,
+    ),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Colors.transparent, elevation: 0,
+      centerTitle: false, foregroundColor: DevHubColors.warmWhite,
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true, fillColor: const Color(0xFF102447),
+      hintStyle: const TextStyle(color: DevHubColors.muted),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      border: OutlineInputBorder(borderRadius: BorderRadius.circular(18), borderSide: BorderSide.none),
+      enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(18), borderSide: BorderSide.none),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(18),
+        borderSide: const BorderSide(color: DevHubColors.blue, width: 1.4),
+      ),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: DevHubColors.navy,
+      indicatorColor: DevHubColors.burgundy.withValues(alpha: .30),
+      labelTextStyle: WidgetStateProperty.resolveWith((states) => TextStyle(
+        fontSize: 11, fontWeight: states.contains(WidgetState.selected) ? FontWeight.w700 : FontWeight.w500,
+        color: states.contains(WidgetState.selected) ? DevHubColors.warmWhite : DevHubColors.muted,
+      )),
+    ),
+  );
+}
+
+
+
+========================================
+FILE: lib\widgets\ambient_background.dart
+========================================
+
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import '../theme/devhub_theme.dart';
+
+class AmbientBackground extends StatefulWidget {
+  final Widget child;
+  const AmbientBackground({super.key, required this.child});
+  @override
+  State<AmbientBackground> createState() => _AmbientBackgroundState();
+}
+
+class _AmbientBackgroundState extends State<AmbientBackground>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController controller = AnimationController(
+    vsync: this, duration: const Duration(seconds: 22),
+  )..repeat();
+
+  @override
+  void dispose() { controller.dispose(); super.dispose(); }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: controller,
+    builder: (context, _) => Stack(
+      fit: StackFit.expand,
+      children: [
+        const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft, end: Alignment.bottomRight,
+              colors: [Color(0xFF071329), Color(0xFF0A1B38), Color(0xFF080F20)],
+            ),
+          ),
+        ),
+        Positioned.fill(child: CustomPaint(painter: _GlowPainter(controller.value))),
+        widget.child,
+      ],
+    ),
+  );
+}
+
+class _GlowPainter extends CustomPainter {
+  final double t;
+  const _GlowPainter(this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..style = PaintingStyle.fill;
+    final colors = [DevHubColors.burgundy, DevHubColors.royalBlue, DevHubColors.red];
+    for (var i = 0; i < 7; i++) {
+      final phase = t * 2 * math.pi + i * 1.55;
+      final x = size.width * (.10 + (.80 * (i % 3) / 2)) + math.sin(phase) * 26;
+      final y = size.height * (.12 + (.76 * (i % 4) / 3)) + math.cos(phase * .7) * 20;
+      final radius = size.shortestSide * .20;
+      paint.shader = RadialGradient(
+        colors: [colors[i % colors.length].withValues(alpha: .15), Colors.transparent],
+      ).createShader(Rect.fromCircle(center: Offset(x, y), radius: radius));
+      canvas.drawCircle(Offset(x, y), radius, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _GlowPainter old) => old.t != t;
+}
+
+
+
+========================================
+FILE: lib\widgets\neon_card.dart
+========================================
+
+import 'dart:ui';
+import 'package:flutter/material.dart';
+import '../theme/devhub_theme.dart';
+
+class NeonCard extends StatelessWidget {
+  final Widget child;
+  final EdgeInsets padding;
+  final Color glow;
+
+  const NeonCard({
+    super.key,
+    required this.child,
+    this.padding = const EdgeInsets.all(16),
+    this.glow = DevHubColors.royalBlue,
+  });
+
+  @override
+  Widget build(BuildContext context) => AnimatedContainer(
+    duration: const Duration(milliseconds: 320),
+    curve: Curves.easeOutCubic,
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(24),
+      gradient: LinearGradient(
+        begin: Alignment.topLeft, end: Alignment.bottomRight,
+        colors: [
+          DevHubColors.panel.withValues(alpha: .88),
+          DevHubColors.navy.withValues(alpha: .82),
+        ],
+      ),
+      boxShadow: [
+        BoxShadow(color: glow.withValues(alpha: .15), blurRadius: 28, spreadRadius: 1),
+        BoxShadow(color: DevHubColors.burgundy.withValues(alpha: .07), blurRadius: 18, offset: const Offset(0, 8)),
+      ],
+      border: Border.all(color: glow.withValues(alpha: .34), width: 1),
+    ),
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(24),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+        child: Padding(padding: padding, child: child),
+      ),
+    ),
+  );
+}
+
+
+
+========================================
+FILE: pubspec.yaml
+========================================
+
+name: github_devhub
+description: Bilingual neon developer discovery and analytics app.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  provider: ^6.1.2
+  http: ^1.2.2
+  firebase_core: ^3.8.1
+  firebase_auth: ^5.3.4
+  cloud_firestore: ^5.5.1
+  firebase_storage: ^12.3.7
+  firebase_messaging: ^15.1.6
+  connectivity_plus: ^6.1.1
+  shared_preferences: ^2.3.3
+  fl_chart: ^0.70.2
+  google_fonts: ^6.2.1
+  lottie: ^3.1.3
+  shimmer: ^3.0.0
+  cached_network_image: ^3.4.1
+  intl: ^0.20.3
+  flutter_localizations:
+    sdk: flutter
+  pdf: ^3.11.1
+  printing: ^5.13.4
+  flutter_local_notifications: ^18.0.1
+  image_picker: ^1.1.2
+  url_launcher: ^6.3.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
